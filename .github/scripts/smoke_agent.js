@@ -186,6 +186,18 @@ function runJSON(bin, args, env, timeout = 30000) {
   return JSON.parse(start >= 0 && end > start ? out.slice(start, end + 1) : out);
 }
 
+// Tokscale splits the stored cost across requests in floating point, so a
+// daily total can be 0.6000000000000001 instead of 0.6. Allow roundoff only
+// for totals after this split; the stored-cost and token checks stay exact.
+const COST_TOLERANCE_USD = 1e-9;
+
+function assertCostClose(actual, expected, message) {
+  assert(
+    Number.isFinite(actual) && Math.abs(actual - expected) <= COST_TOLERANCE_USD,
+    `${message}, got ${actual} (tolerance ${COST_TOLERANCE_USD} USD)`
+  );
+}
+
 // 3. Isolated scratch environment & cache
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'smoke-agent-'));
 try {
@@ -304,7 +316,7 @@ try {
   const day1Tokens = (day1.totalInput || 0) + (day1.totalOutput || 0) +
     (day1.totalCacheRead || 0) + (day1.totalCacheWrite || 0);
   assert.strictEqual(day1Tokens, 2200, `Expected 2026-04-01 tokens 2200, got ${day1Tokens}`);
-  assert.strictEqual(day1.totalCost, 0.4, `Expected 2026-04-01 cost 0.4, got ${day1.totalCost}`);
+  assertCostClose(day1.totalCost, 0.4, 'Expected 2026-04-01 cost 0.4');
 
   const day2 = runJSON(
     TOKSCALE_BIN,
@@ -314,7 +326,7 @@ try {
   const day2Tokens = (day2.totalInput || 0) + (day2.totalOutput || 0) +
     (day2.totalCacheRead || 0) + (day2.totalCacheWrite || 0);
   assert.strictEqual(day2Tokens, 3300, `Expected 2026-04-02 tokens 3300, got ${day2Tokens}`);
-  assert.strictEqual(day2.totalCost, 0.6, `Expected 2026-04-02 cost 0.6, got ${day2.totalCost}`);
+  assertCostClose(day2.totalCost, 0.6, 'Expected 2026-04-02 cost 0.6');
 
   const range = runJSON(
     TOKSCALE_BIN,
@@ -324,7 +336,7 @@ try {
   const rangeTokens = (range.totalInput || 0) + (range.totalOutput || 0) +
     (range.totalCacheRead || 0) + (range.totalCacheWrite || 0);
   assert.strictEqual(rangeTokens, 5500, `Expected range tokens 5500, got ${rangeTokens}`);
-  assert.strictEqual(range.totalCost, 1.0, `Expected range cost 1.0, got ${range.totalCost}`);
+  assertCostClose(range.totalCost, 1.0, 'Expected range cost 1.0');
 
   console.log('[smoke] Verified cross-day exact totals: 2026-04-01=2200, 2026-04-02=3300, total=5500, cost=1.0 (no double-billing)');
 
