@@ -110,6 +110,17 @@ jobs:
         run: |
           python3 .github/scripts/smoke_image.py token-monitor-agent:smoke
 
+      - name: Read local config digest
+        id: local_config
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          temp_dir="$(mktemp -d "${RUNNER_TEMP:?}/smoke-config-digest.XXXXXX")"
+          trap 'rm -rf "$temp_dir"' EXIT
+          docker image save --output "$temp_dir/image.tar" token-monitor-agent:smoke
+          digest="$(python3 .github/scripts/check_tags.py local-config-digest --archive "$temp_dir/image.tar")"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
       - name: Tag and push to GHCR
         if: steps.decide.outputs.build == 'true'
         run: |
@@ -125,12 +136,13 @@ jobs:
 
       - name: Verify published tags
         if: steps.decide.outputs.build == 'true'
+        env:
+          EXPECTED_CONFIG_DIGEST: ${{ steps.local_config.outputs.digest }}
         run: |
-          expected="$(docker image inspect token-monitor-agent:smoke --format '{{.Id}}')"
           python3 .github/scripts/check_tags.py verify \
             --repo ghcr.io/agathonli/token-monitor-agent \
             --tags "${{ steps.lock.outputs.tag }}" latest "overlay-${{ steps.lock.outputs.overlay_sha }}" \
-            --expected-digest "$expected"
+            --expected-digest "$EXPECTED_CONFIG_DIGEST"
 
       - name: Public GHCR package
         if: steps.decide.outputs.build == 'true'

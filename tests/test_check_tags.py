@@ -1,5 +1,8 @@
+import hashlib
 import io
+import json
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
@@ -13,6 +16,42 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / ".github" / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_tags  # noqa: E402
+
+
+CONFIG_DOC = {
+    "architecture": "amd64",
+    "os": "linux",
+    "config": {"Env": ["TOKEN_MONITOR_CLIENTS=hermes"], "Labels": {"Id": "ignored"}},
+    "rootfs": {"type": "layers", "diff_ids": []},
+}
+
+
+def _config_bytes(payload=None) -> bytes:
+    return json.dumps(CONFIG_DOC if payload is None else payload, sort_keys=True).encode("utf-8")
+
+
+def _write_tar(path: Path, entries) -> Path:
+    """Build a docker-save-shaped tar. entries are (name, bytes|None|('symlink', target))."""
+    with tarfile.open(path, "w") as tar:
+        for name, payload in entries:
+            info = tarfile.TarInfo(name)
+            if payload is None:
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                tar.addfile(info)
+            elif isinstance(payload, tuple) and payload[0] == "symlink":
+                info.type = tarfile.SYMTYPE
+                info.linkname = payload[1]
+                tar.addfile(info)
+            else:
+                info.size = len(payload)
+                info.mode = 0o644
+                tar.addfile(info, io.BytesIO(payload))
+    return path
+
+
+def _manifest(rows) -> bytes:
+    return json.dumps(rows).encode("utf-8")
 
 
 class CheckTagsTests(unittest.TestCase):
@@ -240,5 +279,211 @@ class CheckTagsTests(unittest.TestCase):
         mock_verify.side_effect = RuntimeError("failed verification")
         ret = check_tags.main(["verify", "--repo", "ghcr.io/test/image", "--tags", "v1", "latest", "--expected-digest", "sha256:" + "a" * 64])
         self.assertEqual(ret, 1)
+
+    def _run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = check_tags.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def _temp_archive(self, entries, name="image.tar"):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return _write_tar(Path(directory.name) / name, entries)
+
+    @staticmethod
+    def _sha256(payload: bytes) -> str:
+        return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+    def test_local_config_digest_containerd_blob_layout(self):
+        payload = _config_bytes()
+        config_path = "blobs/sha256/" + hashlib.sha256(payload).hexdigest()
+        archive = self._temp_archive(
+            [
+                ("blobs/", None),
+                ("blobs/sha256/", None),
+                (config_path, payload),
+                ("index.json", b'{"schemaVersion":2}'),
+                (
+                    "manifest.json",
+                    _manifest(
+                        [
+                            {
+                                "Config": config_path,
+                                "RepoTags": ["token-monitor-agent:smoke"],
+                                "Layers": ["blobs/sha256/" + "0" * 64],
+                            }
+                        ]
+                    ),
+                ),
+            ]
+        )
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "check_tags.py"), "local-config-digest", "--archive", str(archive)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self._sha256(payload) + "\n")
+        self.assertEqual(result.stderr, "")
+
+    def test_local_config_digest_legacy_layout_hashes_config_bytes(self):
+        misleading = "b" * 64
+        payload = (
+            b'{"architecture":"amd64","os":"linux","config":{"Labels":{"Id":"sha256:'
+            + b"9" * 64
+            + b'"}},"rootfs":{"type":"layers","diff_ids":[]}}'
+        )
+        archive = self._temp_archive(
+            [
+                (misleading + ".json", payload),
+                (misleading + "/VERSION", b"1.0"),
+                (
+                    "manifest.json",
+                    _manifest(
+                        [
+                            {
+                                "Config": misleading + ".json",
+                                "RepoTags": ["token-monitor-agent:smoke"],
+                                "Layers": [misleading + "/layer.tar"],
+                            }
+                        ]
+                    ),
+                ),
+            ]
+        )
+        code, out, err = self._run_cli("local-config-digest", "--archive", str(archive))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, self._sha256(payload) + "\n")
+
+    def test_local_config_digest_fails_closed_without_stdout(self):
+        payload = _config_bytes()
+        blob = "blobs/sha256/" + hashlib.sha256(payload).hexdigest()
+        cases = {
+            "missing manifest": [(blob, payload)],
+            "config member missing": [
+                ("manifest.json", _manifest([{"Config": blob, "RepoTags": [], "Layers": []}]))
+            ],
+            "manifest not a list": [("manifest.json", b'{"Config": "x"}'), (blob, payload)],
+            "manifest empty list": [("manifest.json", b"[]"), (blob, payload)],
+            "multiple rows": [
+                ("manifest.json", _manifest([{"Config": blob}, {"Config": blob}])),
+                (blob, payload),
+            ],
+            "config not an object": [
+                ("manifest.json", _manifest([{"Config": blob}])),
+                (blob, b"[1, 2]"),
+            ],
+            "manifest not json": [("manifest.json", b"not json"), (blob, payload)],
+            "config not json": [("manifest.json", _manifest([{"Config": blob}])), (blob, b"")],
+            "config missing": [("manifest.json", _manifest([{"Config": "", "Layers": []}]))],
+        }
+        for label, entries in cases.items():
+            with self.subTest(label):
+                archive = self._temp_archive(entries)
+                code, out, err = self._run_cli("local-config-digest", "--archive", str(archive))
+                self.assertNotEqual(code, 0, label)
+                self.assertEqual(out, "", label)
+                self.assertTrue(err.strip(), label)
+
+    def test_local_config_digest_rejects_ambiguous_members(self):
+        payload = _config_bytes()
+        blob = "blobs/sha256/" + hashlib.sha256(payload).hexdigest()
+        manifest = _manifest([{"Config": blob, "RepoTags": [], "Layers": []}])
+        cases = {
+            "duplicate manifest.json": [("manifest.json", manifest), ("manifest.json", manifest), (blob, payload)],
+            "duplicate config member": [("manifest.json", manifest), (blob, payload), (blob, payload)],
+        }
+        for label, entries in cases.items():
+            with self.subTest(label):
+                archive = self._temp_archive(entries)
+                code, out, err = self._run_cli("local-config-digest", "--archive", str(archive))
+                self.assertNotEqual(code, 0, label)
+                self.assertEqual(out, "", label)
+                self.assertTrue(err.strip(), label)
+
+    def test_local_config_digest_rejects_unsafe_or_non_regular_members(self):
+        payload = _config_bytes()
+        blob = "blobs/sha256/" + hashlib.sha256(payload).hexdigest()
+        for bad_path in ("/etc/passwd", "../escape.json", "blobs/../../escape.json", "windows\\path.json", "C:/win.json"):
+            with self.subTest(bad_path):
+                archive = self._temp_archive(
+                    [
+                        (bad_path, payload),
+                        ("manifest.json", _manifest([{"Config": bad_path, "RepoTags": [], "Layers": []}])),
+                    ]
+                )
+                code, out, err = self._run_cli("local-config-digest", "--archive", str(archive))
+                self.assertNotEqual(code, 0, bad_path)
+                self.assertEqual(out, "", bad_path)
+                self.assertTrue(err.strip(), bad_path)
+
+        non_regular = {
+            "symlink config": (blob, ("symlink", "/etc/passwd")),
+            "symlink manifest": ("manifest.json", ("symlink", "/etc/passwd")),
+            "directory config": (blob, None),
+            "directory manifest": ("manifest.json", None),
+        }
+        for label, (name, member) in non_regular.items():
+            with self.subTest(label):
+                entries = [
+                    ("manifest.json", _manifest([{"Config": blob, "RepoTags": [], "Layers": []}])),
+                    (blob, payload),
+                ]
+                entries = [(name, member) if entry[0] == name else entry for entry in entries]
+                archive = self._temp_archive(entries)
+                code, out, err = self._run_cli("local-config-digest", "--archive", str(archive))
+                self.assertNotEqual(code, 0, label)
+                self.assertEqual(out, "", label)
+                self.assertTrue(err.strip(), label)
+
+    def test_local_config_digest_rejects_oversized_members(self):
+        payload = _config_bytes()
+        blob = "blobs/sha256/" + hashlib.sha256(payload).hexdigest()
+        manifest = _manifest([{"Config": blob, "RepoTags": [], "Layers": []}])
+
+        archive = self._temp_archive([(blob, payload + b" " * 256), ("manifest.json", manifest)])
+        with patch.object(check_tags, "MAX_CONFIG_BYTES", 128):
+            code, out, err = self._run_cli("local-config-digest", "--archive", str(archive))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertTrue(err.strip())
+
+        archive = self._temp_archive([(blob, payload), ("manifest.json", manifest + b" " * 512)])
+        with patch.object(check_tags, "MAX_MANIFEST_BYTES", 128):
+            code, out, err = self._run_cli("local-config-digest", "--archive", str(archive))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertTrue(err.strip())
+
+    def test_local_config_digest_rejects_missing_or_invalid_archive(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        not_tar = Path(directory.name) / "not-a-tar.tar"
+        not_tar.write_bytes(b"this is not a tar archive")
+        cases = {
+            "nonexistent": Path(directory.name) / "absent.tar",
+            "directory": Path(directory.name),
+            "not a tar": not_tar,
+        }
+        for label, path in cases.items():
+            with self.subTest(label):
+                code, out, err = self._run_cli("local-config-digest", "--archive", str(path))
+                self.assertNotEqual(code, 0, label)
+                self.assertEqual(out, "", label)
+                self.assertTrue(err.strip(), label)
+
+    @patch("check_tags.inspect_manifest")
+    def test_verify_rejects_all_three_tags_pointing_at_old_image(self, mock_inspect):
+        old = "sha256:" + "a" * 64
+        mock_inspect.return_value = {"schemaVersion": 2, "config": {"digest": old}}
+        with self.assertRaisesRegex(RuntimeError, "tested image"):
+            check_tags.verify_published_tags(
+                "ghcr.io/agathonli/token-monitor-agent",
+                ["v0.77.0", "latest", "overlay-abc1234"],
+                "sha256:" + "b" * 64,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
