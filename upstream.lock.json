@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "source": "Javis603/token-monitor",
-  "tag": "v0.117.0",
-  "version": "0.117.0",
-  "commit": "51d3fec9c661920daf93d5b55c5f74c4c3d74bc4",
-  "publishedAt": "2026-12-30T15:35:27Z",
-  "tarballUrl": "https://api.github.com/repos/Javis603/token-monitor/tarball/v0.117.0",
-  "htmlUrl": "https://github.com/Javis603/token-monitor/releases/tag/v0.117.0",
+  "tag": "v0.118.0",
+  "version": "0.118.0",
+  "commit": "4f931b9b37fb373cf59f2503b3fd024201ade713",
+  "publishedAt": "2026-12-31T13:07:59Z",
+  "tarballUrl": "https://api.github.com/repos/Javis603/token-monitor/tarball/v0.118.0",
+  "htmlUrl": "https://github.com/Javis603/token-monitor/releases/tag/v0.118.0",
   "prerelease": false
 }
